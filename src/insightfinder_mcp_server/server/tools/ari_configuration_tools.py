@@ -372,9 +372,9 @@ async def setupARIConfiguration(
     return {
         "status": "success",
         "message": f"ARI configuration {action} successfully. Model: {modelType} / {modelVersion}.{default_note}",
+        # No API keys in the result: the caller logs and streams it to the chat UI.
         "configuration": {
             "mcpServerUrl": mcpServerUrl,
-            "mcpApiKey": mcpApiKey,
             "modelType": modelType,
             "llmServerUrl": llmServerUrl,
             "modelVersion": modelVersion,

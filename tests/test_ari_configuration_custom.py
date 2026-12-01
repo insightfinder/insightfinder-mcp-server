@@ -116,3 +116,12 @@ def test_other_types_still_check_the_version_list():
     assert result["status"] == "error"
     assert "Invalid modelVersion" in result["message"]
     assert _posted() == []
+
+
+def test_result_carries_no_api_keys():
+    # mcp-service logs and streams this result to the chat UI.
+    result = _setup(llmApiKey="sk-llm-SECRET", mcpApiKey="insightfinder_api-SECRET")
+    assert result["status"] == "success", result
+    assert "SECRET" not in repr(result)
+    assert _posted()[0]["mcpApiKey"] == "insightfinder_api-SECRET"
+    assert _posted()[0]["llmApiKey"] == "sk-llm-SECRET"

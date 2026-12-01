@@ -1311,13 +1311,13 @@ class HTTPMCPServer:
 
             if settings.HTTP_AUTH_METHOD == "api_key":
                 print(f"API Key: {settings.HTTP_API_KEY[:8]}...", file=sys.stderr)
-                print(f"Usage: curl -H 'X-API-Key: {settings.HTTP_API_KEY}' http://localhost:{settings.SERVER_PORT}/mcp", file=sys.stderr)
+                print(f"Usage: curl -H 'X-API-Key: <HTTP_API_KEY>' http://localhost:{settings.SERVER_PORT}/mcp", file=sys.stderr)
             elif settings.HTTP_AUTH_METHOD == "bearer":
                 print(f"Bearer Token: {settings.HTTP_BEARER_TOKEN[:8]}...", file=sys.stderr)
-                print(f"Usage: curl -H 'Authorization: Bearer {settings.HTTP_BEARER_TOKEN}' http://localhost:{settings.SERVER_PORT}/mcp", file=sys.stderr)
+                print(f"Usage: curl -H 'Authorization: Bearer <HTTP_BEARER_TOKEN>' http://localhost:{settings.SERVER_PORT}/mcp", file=sys.stderr)
             elif settings.HTTP_AUTH_METHOD == "basic":
                 print(f"Basic Auth: {settings.HTTP_BASIC_USERNAME}:{settings.HTTP_BASIC_PASSWORD[:4]}...", file=sys.stderr)
-                print(f"Usage: curl -u '{settings.HTTP_BASIC_USERNAME}:{settings.HTTP_BASIC_PASSWORD}' http://localhost:{settings.SERVER_PORT}/mcp", file=sys.stderr)
+                print(f"Usage: curl -u '{settings.HTTP_BASIC_USERNAME}:<HTTP_BASIC_PASSWORD>' http://localhost:{settings.SERVER_PORT}/mcp", file=sys.stderr)
 
             if settings.HTTP_IP_WHITELIST:
                 print(f"IP Whitelist: {settings.HTTP_IP_WHITELIST}", file=sys.stderr)
