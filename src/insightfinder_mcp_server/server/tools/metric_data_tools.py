@@ -2,7 +2,7 @@
 Metric data tools for the InsightFinder MCP server.
 
 This module provides tools for fetching and analyzing metric time-series data:
-- get_metric_data: Fetch metric line chart UI URL for specified metrics and instances
+- get_metric_data: Fetch a metric's statistics and line chart UI URL for an instance
 - list_available_metrics: List all available metrics for a project
 
 These tools help users visualize and analyze metric trends, patterns, and historical data points.
@@ -19,6 +19,7 @@ from urllib.parse import quote
 from ..server import mcp_server
 from ...api_client.client_factory import get_current_api_client
 from ...config.settings import settings
+from .capacity_tools import series_stats, system_guard, systems_of
 from .get_time import (
     get_time_range_ms,
     resolve_system_timezone,
@@ -126,11 +127,16 @@ async def get_metric_data(
     instance_name: str,
     metric_list: List[str],
     start_time: Optional[Union[str, int]] = None,
-    end_time: Optional[Union[str, int]] = None
+    end_time: Optional[Union[str, int]] = None,
+    system_name: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Get UI URL for fetching metric line chart data. Returns a URL that users can click
-    to visualize metric data in the InsightFinder UI.
+    Get a metric's statistics over a time range (avg, p50, p95, max, min per metric, in the unit
+    the metric is stored in) and the UI URL of its line chart, which users can click to
+    visualize the data in the InsightFinder UI.
+
+    **SYSTEM:** when the question is about one system, pass system_name. A project that belongs
+    to another system is then rejected, so one system's data is never used to answer about another.
 
     **IMPORTANT: URL FORMAT**
     - Always returns the raw URL without any formatting, parentheses, or brackets
@@ -155,6 +161,7 @@ async def get_metric_data(
     
     Args:
         project_name: Project name (required)
+        system_name: The system the question is about (display name or id); recommended
         instance_name: Instance/host name (required)
         metric_list: List of metric names (required, e.g., ["CPU", "Memory"])
         start_time: Start time. Accepts human-readable formats or milliseconds.
@@ -165,6 +172,7 @@ async def get_metric_data(
     Returns:
         - status: "success" or "error"
         - ui-url: Direct URL to InsightFinder UI visualization
+        - statistics: per metric avg, p50, p95, max, min and n (number of data points)
         - metadata: Query parameters and time range
         
     Example:
@@ -275,6 +283,13 @@ async def get_metric_data(
             }
         
         customer_name, actual_project_name, display_project_name, instance_list, system_id, display_to_real_map = project_info
+
+        # A project outside the system the question is about must not be read (II-26470).
+        if system_name:
+            framework = await api_client.get_system_framework()
+            guard = system_guard(systems_of(framework), system_name, [actual_project_name])
+            if "error" in guard:
+                return guard["error"]
 
         # Validate instance name if we have the instance list (accepts display name or real name)
         real_names_set = set(display_to_real_map.values())
@@ -401,10 +416,22 @@ async def get_metric_data(
             f"&projectDisplayName={encoded_display_project_name}&justInstanceDisplayList={encoded_instance_display_name}"
         )
 
+        # Statistics of the series already downloaded, so the values themselves reach the model.
+        statistics = []
+        for chart in response_data:
+            stats = series_stats([point.get("metricValue") for point in chart.get("metricData") or []
+                                  if isinstance(point, dict)]) if isinstance(chart, dict) else None
+            if stats:
+                statistics.append({"project": actual_project_name, "instance": real_instance_name,
+                                   "metric": chart.get("metricName"), **stats,
+                                   "unit": "as stored for this metric"})
+
         return {
             "status": "success",
             "ui-url": ui_url,
             "message": "Click the URL to visualize metric data in the InsightFinder UI",
+            "statistics": statistics,
+            "exact_values": statistics,
             "metadata": {
                 "projectName": project_name,
                 "instanceName": instance_name,
