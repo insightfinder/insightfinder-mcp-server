@@ -52,7 +52,8 @@ IC_RESULT = {
         "ambiguousRoles": {}, "assumedUnits": {"Memory": "read as an absolute amount"},
         "instancesScanned": 9, "instancesTotal": 12, "labelCounts": {"OK": 1, "Scale down": 1,
                                                                      "Scale up": 1},
-        "totals": {"memoryRequestedGiB": 1986.98},
+        "kubernetes": True,
+        "totals": {"memoryRequestedGiB": 1986.98, "memoryReclaimableGiB": 43.04},
         "workloads": [
             _row("causalworker", "Scale down", 28672.0, 15435.76, 19295.0, 44071.9),
             _row("predictiontimelineworker", "Scale up", 28672.0, 24550.7, 30689.0, 0.0,
@@ -60,8 +61,18 @@ IC_RESULT = {
                  recommendation={"cpuAtLimit": True, "cpuLimitCores": 7.0,
                                  "cpuProposedCores": 8.8},
                  instancesRead=2),
-            _row("cron", "OK", 256.0, 90.7, 114.0, 0.0),
+            _row("cron", "OK", 256.0, 90.7, 114.0, 0.0,
+                 usage={"cpuP95Percent": 4.0},
+                 recommendation={"cpuIdle": True, "replicasProposed": 2.0}),
         ],
+    }, {
+        "projectName": "prod-k8s-nodes-3", "tier": "B", "kubernetes": True,
+        "totals": {}, "labelCounts": {"OK": 1},
+        "workloads": [{
+            "component": "k8s Hosts", "replicas": 65.4, "instanceCount": 92, "instancesRead": 92,
+            "usage": {"memoryAvgPercent": 23.9, "cpuAvgPercent": 12.3, "hotInstances": 35},
+            "recommendation": {"tier": "B", "label": "OK", "action": "x",
+                               "memoryReclaimableMiB": 0.0, "memoryCapacityMiB": 49152.0}}],
     }],
 }
 
@@ -101,13 +112,23 @@ def test_overview_keeps_ic_numbers_and_reports_scope():
     assert out["scope"]["not_assessable"][0]["project"] == "prod-k8s-replicas"
     assert out["totals"]["memory_reclaimable_gib"] == 467.4 or out["totals"][
         "memory_reclaimable_gib"] == 467.5
-    assert [r["workload"] for r in out["largest_reclaimable_memory"]] == ["causalworker"]
-    needs = out["needs_more_capacity"]
-    assert [r["workload"] for r in needs] == ["predictiontimelineworker"]
+    # Every sized row that needs a change, scale-ups first; OK rows and host pools stay out.
+    assert [r["workload"] for r in out["workloads"]] == ["predictiontimelineworker",
+                                                         "causalworker"]
+    needs = out["workloads"]
     assert needs[0]["cpu_at_limit"] is True and needs[0]["cpu_proposed_cores"] == 8.8
     assert needs[0]["sampled"] == "sized from 2 of 4 instances"
     # CPU-bound with memory in use: no memory change is proposed.
     assert "memory_proposed_gib" not in needs[0]
+    assert out["by_label"]["Scale down"] == {"workloads": 1, "memory_reclaimable_gib": 43.04}
+    assert out["by_label"]["OK"]["workloads"] == 2
+    assert [r["workload"] for r in out["cpu"]["at_limit"]] == ["predictiontimelineworker"]
+    assert [r["workload"] for r in out["cpu"]["idle"]] == ["cron"]
+    assert out["fewer_replicas_candidates"][0]["replicas_proposed"] == 2.0
+    pool = out["host_pools"][0]
+    assert pool["workload"] == "k8s Hosts" and pool["memory_capacity_gib"] == 48.0
+    assert pool["reclaimable_workload_memory_in_hosts"] == 0.9
+    assert out["exact_values"][0]["by_label"] == out["by_label"]
     assert out["exact_values"][0]["capacity_totals"] == out["totals"]
     assert out["projects"][0]["units_assumed"] == {"Memory": "read as an absolute amount"}
     assert out["projects"][0]["ambiguous_metrics"] is None
@@ -116,8 +137,8 @@ def test_overview_keeps_ic_numbers_and_reports_scope():
 
 def test_rightsizing_rows_are_ic_values_with_ok_rows_counted():
     out = build_rightsizing(IC_RESULT, "US/Eastern", include_ok=False)
-    assert out["label_counts"] == {"Scale down": 1, "Scale up": 1, "OK": 1}
-    assert out["rows_omitted_as_ok"] == 1
+    assert out["label_counts"] == {"Scale down": 1, "Scale up": 1, "OK": 2}
+    assert out["rows_omitted_as_ok"] == 2
     causal = out["workloads"][0]
     assert causal["label"] == "Scale down"
     assert causal["memory_request_gib"] == 28.0
@@ -128,7 +149,7 @@ def test_rightsizing_rows_are_ic_values_with_ok_rows_counted():
     # 4 replicas on average, 4 pods seen: the second number adds nothing.
     assert causal["replicas"] == 4.0 and "pods_seen" not in causal
     assert out["exact_values"][0]["memory_reclaimable_gib"] == 43.04
-    assert len(build_rightsizing(IC_RESULT, "US/Eastern", include_ok=True)["workloads"]) == 3
+    assert len(build_rightsizing(IC_RESULT, "US/Eastern", include_ok=True)["workloads"]) == 4
 
 
 class _Client:
