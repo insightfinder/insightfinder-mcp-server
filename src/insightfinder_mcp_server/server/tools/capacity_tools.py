@@ -1,8 +1,9 @@
 """
 Capacity planning tools (II-26470).
 
-- get_capacity_overview: fleet totals, tiers and the workloads that stand out, for a system
-- get_rightsizing_recommendations: one row per workload of one project
+- get_capacity_overview: one read of a system: totals, every workload that needs a change, CPU,
+  replicas and host pools
+- get_rightsizing_recommendations: drill-down into one project or one workload
 
 Every number comes from InfrastructureCore's /api/v1/metric-stats-external, which reads the usage
 metrics of the window and classifies each workload. Nothing is recomputed here: these tools only
@@ -26,6 +27,10 @@ from .system_info_tools import _framework_key, parse_system_json
 logger = logging.getLogger(__name__)
 
 DEFAULT_WINDOW_DAYS = 7
+# Most workload rows one overview returns; the rest are counted.
+_MAX_ROWS = 100
+# Rows come in this order; within a label, the most reclaimable memory first.
+_LABEL_ORDER = ("Scale up", "Right-size", "Investigate", "Scale down", "Scale down candidate")
 _MIB_PER_GIB = 1024.0
 
 
@@ -160,6 +165,12 @@ def workload_row(project_name: str, row: Dict[str, Any]) -> Dict[str, Any]:
         "cpu_peak_percent": _round(usage.get("cpuPeakPercent"), 1),
         "memory_at_risk": bool(rec.get("memoryAtRisk")),
         "cpu_at_limit": bool(rec.get("cpuAtLimit")),
+        "cpu_idle": bool(rec.get("cpuIdle")),
+        # Every replica is idle: this many would carry the load (never fewer than 2).
+        "replicas_proposed": rec.get("replicasProposed"),
+        # Hosts known by percent only: the memory of one host.
+        "memory_capacity_gib": _gib(rec.get("memoryCapacityMiB")),
+        "tier": rec.get("tier"),
     }
     read, total = row.get("instancesRead"), row.get("instanceCount")
     if read is not None and total and read < total:
@@ -198,33 +209,58 @@ def _totals(totals: Dict[str, Any]) -> Dict[str, Any]:
         "workloads_with_reclaimable_memory": totals.get("workloadsWithReclaimableMemory"),
         "workloads_memory_at_risk": totals.get("memoryAtRisk"),
         "workloads_at_cpu_limit": totals.get("cpuAtLimit"),
+        # Sum over workloads with a known CPU limit: the limit and the average used, per replica.
+        "cpu_limit_cores": _round(totals.get("cpuLimitCores"), 1),
+        "cpu_avg_used_cores": _round(totals.get("cpuAvgUsedCores"), 1),
+        "workloads_cpu_idle": totals.get("cpuIdle"),
+        "fewer_replica_candidates": totals.get("fewerReplicaCandidates"),
     }
 
 
+def _pick(row: Dict[str, Any], keys: tuple) -> Dict[str, Any]:
+    return {k: row[k] for k in keys if k in row}
+
+
+_CPU_KEYS = ("project", "workload", "container", "replicas", "label", "cpu_limit_cores",
+             "cpu_avg_cores", "cpu_p95_cores", "cpu_avg_percent", "cpu_p95_percent",
+             "cpu_proposed_cores")
+_REPLICA_KEYS = ("project", "workload", "container", "replicas", "replicas_proposed", "label",
+                 "cpu_p95_percent", "cpu_peak_percent", "memory_p95_percent")
+
+
 def build_overview(data: Dict[str, Any], tz_name: str, top_n: int) -> Dict[str, Any]:
-    """The fleet view of InfrastructureCore's result: totals, tiers and the rows that stand out."""
-    rows = [workload_row(p.get("projectName"), w)
-            for p in data.get("projects") or [] for w in p.get("workloads") or []]
-
-    def top(key: str, reverse: bool = True) -> List[Dict[str, Any]]:
-        have = [r for r in rows if r.get(key) is not None]
-        return sorted(have, key=lambda r: r[key], reverse=reverse)[:top_n]
-
-    at_risk = [r for r in rows if r.get("memory_at_risk") or r.get("cpu_at_limit")
-               or r.get("label") == "Scale up"]
-    reclaimable = [r for r in top("memory_reclaimable_gib") if r["memory_reclaimable_gib"] > 0]
-    projects = [{
-        "project": p.get("projectName"),
-        "tier": p.get("tier"),
-        "roles": p.get("roles"),
-        # Caveats: a role several metrics could fill, and units taken from values, not names.
-        "ambiguous_metrics": p.get("ambiguousRoles") or None,
-        "units_assumed": p.get("assumedUnits") or None,
-        "instances_scanned": p.get("instancesScanned"),
-        "instances_total": p.get("instancesTotal"),
-        "label_counts": p.get("labelCounts"),
-        "totals": _totals(p.get("totals") or {}),
-    } for p in data.get("projects") or []]
+    """The whole answer from one read: totals, sums per label, every workload that needs a
+    change, the CPU picture, fewer-replica candidates and host pools."""
+    projects = data.get("projects") or []
+    rows = [workload_row(p.get("projectName"), w) for p in projects for w in p.get("workloads") or []]
+    # Sums per label, so the answer never adds rows up itself.
+    by_label: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        entry = by_label.setdefault(row.get("label") or "Unknown",
+                                    {"workloads": 0, "memory_reclaimable_gib": 0.0})
+        entry["workloads"] += 1
+        entry["memory_reclaimable_gib"] = round(
+            entry["memory_reclaimable_gib"] + row["memory_reclaimable_gib"], 2)
+    # Sized workloads that need a change; hosts known by percent only are listed apart.
+    changes = sorted((r for r in rows if r.get("tier") == "A" and r.get("label") in _LABEL_ORDER),
+                     key=lambda r: (_LABEL_ORDER.index(r["label"]), -r["memory_reclaimable_gib"]))
+    shown = changes[:_MAX_ROWS]
+    idle = sorted((r for r in rows if r.get("cpu_idle")), key=lambda r: r["cpu_p95_percent"])
+    fewer = sorted((r for r in rows if r.get("replicas_proposed") is not None),
+                   key=lambda r: r["replicas_proposed"] - r["replicas"])
+    # Memory the Kubernetes workloads can give back, as a number of hosts of each Kubernetes pool.
+    kubernetes = {p.get("projectName") for p in projects if p.get("kubernetes")}
+    reclaimable = sum((p.get("totals") or {}).get("memoryReclaimableGiB") or 0
+                      for p in projects if p.get("projectName") in kubernetes)
+    pools = []
+    for row in rows:
+        if row.get("tier") != "B":
+            continue
+        pool = dict(row)
+        if row["project"] in kubernetes and row.get("memory_capacity_gib") and reclaimable:
+            pool["reclaimable_workload_memory_in_hosts"] = round(
+                reclaimable / row["memory_capacity_gib"], 1)
+        pools.append(pool)
     totals = _totals(data.get("totals") or {})
     return {
         "status": "success",
@@ -232,24 +268,49 @@ def build_overview(data: Dict[str, Any], tz_name: str, top_n: int) -> Dict[str, 
         "tiers": ("A = usage, request and limit known (sizes in GiB/cores); B = percent usage "
                   "only (headroom, no sizes); C = cannot be assessed."),
         "totals": totals,
-        "projects": projects,
-        "needs_more_capacity": at_risk[:max(top_n, 20)],
-        "largest_reclaimable_memory": reclaimable,
-        "top_by_memory_peak": top("memory_peak_gib"),
-        "top_by_cpu_p95_cores": top("cpu_p95_cores"),
-        "lowest_cpu_p95_percent": top("cpu_p95_percent", reverse=False),
-        "next": ("Call get_rightsizing_recommendations(system_name, project_name) for every "
-                 "row of one project."),
-        "exact_values": [{"capacity_totals": totals, "system": data.get("systemName"),
-                          "partial": bool(data.get("partial"))}]
-                        + [_exact(r) for r in at_risk[:max(top_n, 20)] + reclaimable],
+        "by_label": by_label,
+        "projects": [{
+            "project": p.get("projectName"),
+            "tier": p.get("tier"),
+            "roles": p.get("roles"),
+            # Caveats: a role several metrics could fill, and units taken from values, not names.
+            "ambiguous_metrics": p.get("ambiguousRoles") or None,
+            "units_assumed": p.get("assumedUnits") or None,
+            "instances_scanned": p.get("instancesScanned"),
+            "instances_total": p.get("instancesTotal"),
+            "label_counts": p.get("labelCounts"),
+            "totals": _totals(p.get("totals") or {}),
+        } for p in projects],
+        "workloads": shown,
+        "workloads_not_shown": len(changes) - len(shown),
+        "cpu": {
+            "note": ("No CPU request is collected, so CPU is compared with its limit and no "
+                     "reclaimable-cores total exists. Idle = p95 of the busiest replica under "
+                     "10% of the limit."),
+            "at_limit": [_pick(r, _CPU_KEYS) for r in rows if r.get("cpu_at_limit")],
+            "idle": [_pick(r, _CPU_KEYS) for r in idle[:top_n]],
+            "idle_not_shown": max(0, len(idle) - top_n),
+        },
+        "fewer_replicas_candidates": [_pick(r, _REPLICA_KEYS) for r in fewer[:top_n]],
+        "fewer_replicas_not_shown": max(0, len(fewer) - top_n),
+        "host_pools": pools,
+        "caveats": [
+            "A peak over this window misses spikes that come less often (monthly batch jobs).",
+            "Where the memory request equals the limit, lowering the request lowers the limit too.",
+            "A workload at its CPU limit hides its real demand: its proposed CPU is a lower bound.",
+            "Hosts are scheduled by requests: fewer hosts are possible only after requests are "
+            "lowered.",
+        ],
+        "exact_values": [{"capacity_totals": totals, "by_label": by_label,
+                          "system": data.get("systemName"), "partial": bool(data.get("partial"))}]
+                        + [_exact(r) for r in shown],
     }
 
 
 _EXACT_KEYS = ("project", "workload", "container", "replicas", "label", "memory_request_gib",
                "memory_limit_gib", "memory_peak_gib", "memory_proposed_gib",
                "memory_reclaimable_gib", "cpu_p95_cores", "cpu_limit_cores", "cpu_p95_percent",
-               "sampled")
+               "cpu_proposed_cores", "replicas_proposed", "sampled")
 
 
 def _exact(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -323,27 +384,32 @@ async def get_capacity_overview(
     top_n: int = 10,
 ) -> Dict[str, Any]:
     """
-    Capacity and cost overview of a system from its real CPU and memory usage: what is requested,
-    what is used at peak, what can be given back, and which workloads need more.
+    Capacity and cost picture of a system from its real CPU and memory usage, in ONE read: what
+    is requested, what is used at peak, what can be given back, which workloads need more, where
+    CPU is idle or at its limit, which workloads could run fewer replicas, and the host pools.
 
-    Use this FIRST for any question about capacity, cost, savings, right-sizing, scaling up or
-    down, over- or under-provisioning, headroom or utilization of a system. It reads every metric
-    project of the system in one call; do not loop over instances with get_metric_data.
+    Use this FIRST, and normally ONLY this, for any question about capacity, cost, savings,
+    optimization, right-sizing, scaling up or down, over- or under-provisioning, headroom or
+    utilization of a system. It reads every metric project of the system and already returns one
+    row per workload that needs a change: do not call another tool per project or per instance.
 
     The numbers are usage statistics over the window (default: last 7 days, at most 30). Load is
     measured by these values only, never by anomaly counts. Savings are in GiB, cores, replicas
-    and nodes: no prices are connected, so never state a dollar amount.
+    and nodes: no prices are connected, so never state a dollar amount. Quote totals, `by_label`
+    sums, labels and proposed values as returned: never add rows up or estimate a number.
 
     Args:
         system_name: System display name or id (required).
         project_names: Only these projects of the system. A project of another system is rejected.
         start_time / end_time: Window; human-readable or milliseconds. Longer than 30 days is cut.
-        top_n: How many rows each ranked list holds (default 10).
+        top_n: How many rows the idle-CPU and fewer-replica lists hold (default 10).
 
     Returns:
         scope (system, projects read, window, time zone, partial / coverage, not assessable),
-        totals, per-project tier and label counts, and ranked workload lists. `scope.partial`
-        true means the time budget cut the read: say so and give the coverage.
+        totals, by_label (workloads and reclaimable GiB per label), workloads (every sized row
+        that needs a change), cpu (at limit, idle), fewer_replicas_candidates, host_pools (nodes
+        and VMs known by percent) and caveats. `scope.partial` true means the time budget cut the
+        read: say so and give the coverage.
     """
     fetched = await _fetch(system_name, project_names or [], start_time, end_time)
     if "error" in fetched:
@@ -361,16 +427,19 @@ async def get_rightsizing_recommendations(
     end_time: Optional[Union[str, int]] = None,
 ) -> Dict[str, Any]:
     """
-    Right-sizing recommendation for every workload of one project: current memory request and
-    limit, peak and p95 usage over the window, the proposed value, what can be reclaimed and a
-    label (Scale up, Scale down, Right-size, Investigate, OK).
+    Drill-down into one project or one workload (component_name) AFTER get_capacity_overview,
+    only when the user asks about that project or workload, or wants the rows that need no
+    change. The overview already holds every row that needs a change; this call reads the data
+    again. Each row: memory request and limit, peak and p95 usage, the proposed value, what can
+    be reclaimed and a label (Scale up, Scale down, Right-size, Investigate, OK).
 
     Labels and proposed values are computed by InsightFinder from the window's usage: quote them
     as they are, do not recompute or re-label. A workload carries one label only. Memory is sized
     from the window PEAK; CPU from p95. `sampled` on a row means it was sized from some of its
     replicas. `replicas` is the average number running at once over the window; `pods_seen` is
-    how many different ones ran (more when pods restart or autoscale). Namespaces are not known here: join on the workload (component) name, which may be
-    the Kubernetes workload name without a prefix.
+    how many different ones ran (more when pods restart or autoscale). Namespaces are not known
+    here: join on the workload (component) name, which may be the Kubernetes workload name
+    without a prefix.
 
     Args:
         system_name: System display name or id (required).
