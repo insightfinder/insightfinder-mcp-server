@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 _SYSFRAME_TIMEOUT_S = 90.0  # systemframework is slow on large accounts
+_CAPACITY_TIMEOUT_S = 240.0  # above InfrastructureCore's own 180 s budget
 
 
 class InsightFinderAPIClient:
@@ -1274,6 +1275,45 @@ class InsightFinderAPIClient:
         except Exception as e:
             logger.error(f"Unexpected error fetching system framework: {str(e)}")
             return None
+
+    async def get_capacity_stats(
+        self,
+        owner: str,
+        system_id: str,
+        project_names: Optional[List[str]] = None,
+        start_time_ms: Optional[int] = None,
+        end_time_ms: Optional[int] = None,
+        component_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Capacity statistics and right-sizing rows of a system's metric projects, computed by
+        InfrastructureCore on demand (/api/v1/metric-stats-external). {"status", "data"}."""
+        params: Dict[str, Any] = {"customerName": owner, "systemName": system_id}
+        if project_names:
+            params["projectNameList"] = json.dumps(project_names)
+        if start_time_ms is not None and end_time_ms is not None:
+            params["startTime"] = int(start_time_ms)
+            params["endTime"] = int(end_time_ms)
+        if component_name:
+            params["componentName"] = component_name
+        try:
+            # InfrastructureCore gives itself a 180 s budget and answers partial past it.
+            async with httpx.AsyncClient(timeout=_CAPACITY_TIMEOUT_S) as client:
+                base_url = settings.INSIGHTFINDER_INTERNAL_API_URL or self.base_url
+                response = await client.get(f"{base_url}/api/v1/metric-stats-external",
+                                            params=params, headers=self.headers)
+                response.raise_for_status()
+                data = response.json()
+        except httpx.HTTPStatusError as e:
+            logger.error(f"metric-stats-external failed with status {e.response.status_code}")
+            return {"status": "error",
+                    "message": f"Capacity statistics request failed with status "
+                               f"{e.response.status_code}: {e.response.text[:200]}"}
+        except (httpx.RequestError, ValueError) as e:
+            logger.error(f"metric-stats-external error: {e}")
+            return {"status": "error", "message": "Capacity statistics request failed"}
+        if not isinstance(data, dict):
+            return {"status": "error", "message": "Unexpected capacity statistics response"}
+        return {"status": "success", "data": data}
 
     async def get_metric_data(
         self,
