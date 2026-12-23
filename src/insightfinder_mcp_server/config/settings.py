@@ -38,6 +38,19 @@ class Settings:
     # the caller gives no lookback_days. UIE takes the window from the tool and has no default.
     SERVICENOW_TICKET_LOOKBACK_DAYS: int = int(os.getenv("SERVICENOW_TICKET_LOOKBACK_DAYS", "30"))
 
+    # RCA evidence tools (II-26508). Default look-back before an incident when the caller gives
+    # none: the RCA verification window (240 minutes).
+    RCA_EVIDENCE_LOOKBACK_MINUTES: int = int(os.getenv("RCA_EVIDENCE_LOOKBACK_MINUTES", "240"))
+    # What counts as a restart in an event's text or pattern (get_restart_events), one regular
+    # expression per comma-separated item, case ignored: Kubernetes event reasons and the start
+    # lines of the services. Override per deployment with RCA_RESTART_SIGNALS.
+    RCA_RESTART_SIGNALS: str = os.getenv(
+        "RCA_RESTART_SIGNALS",
+        "Killing,OOMKilled,BackOff,Startup probe failed,FailedMount,MountVolume,"
+        "FailedAttachVolume,FailedScheduling,FailedPreStopHook,Pulling image,"
+        "Created container,Started container,workerdrain,opentelemetry-javaagent,"
+        "Started oejs?\\.,jetty-\\d,Starting .* threads")
+
     # Logging Configuration
     ENABLE_DEBUG_MESSAGES: bool = os.getenv("ENABLE_DEBUG_MESSAGES", "false").lower() == "true"
     
