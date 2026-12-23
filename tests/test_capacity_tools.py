@@ -135,6 +135,31 @@ def test_overview_keeps_ic_numbers_and_reports_scope():
     assert "$" not in json.dumps(out)
 
 
+def test_overview_of_a_large_system_stays_under_the_chat_result_limit():
+    hosts = [{"component": f"host-{i}", "replicas": 1.0, "instanceCount": 1, "instancesRead": 1,
+              "usage": {"memoryAvgPercent": 20.0, "memoryP95Percent": float(i % 90),
+                        "cpuAvgPercent": 10.0, "cpuP95Percent": 30.0},
+              "recommendation": {"tier": "B", "label": "OK", "action": "No change needed " * 5,
+                                 "memoryReclaimableMiB": 0.0, "memoryCapacityMiB": 49152.0}}
+             for i in range(300)]
+    pods = [_row(f"workload-with-a-long-name-{i}", "Scale up", 28672.0, 27000.5, 33750.0, 0.0,
+                 usage={"cpuP95Cores": 7.0, "cpuP95Percent": 100.0, "memoryP95Percent": 91.2,
+                        "memoryAvgPercent": 80.1, "memoryPeakPercent": 94.2},
+                 recommendation={"cpuAtLimit": True, "cpuLimitCores": 7.0, "cpuProposedCores": 8.8,
+                                 "memoryAtRisk": True, "action": "Raise the memory request " * 5},
+                 instancesRead=2)
+            for i in range(300)]
+    big = dict(IC_RESULT, projects=[dict(IC_RESULT["projects"][0], workloads=pods),
+                                    dict(IC_RESULT["projects"][1], workloads=hosts)])
+    assert len(json.dumps(build_overview(big, "US/Eastern", capacity_tools._MAX_TOP_N))) < 80000
+    out = build_overview(big, "US/Eastern", top_n=10)
+    assert len(json.dumps(out)) < 70000
+    assert len(out["workloads"]) == 50 and out["workloads_not_shown"] == 250
+    assert len(out["cpu"]["at_limit"]) == 10 and out["cpu"]["at_limit_not_shown"] == 290
+    assert len(out["host_pools"]) == 10 and out["host_pools_not_shown"] == 290
+    assert out["host_pools"][0]["memory_p95_percent"] == 89.0
+
+
 def test_rightsizing_rows_are_ic_values_with_ok_rows_counted():
     out = build_rightsizing(IC_RESULT, "US/Eastern", include_ok=False)
     assert out["label_counts"] == {"Scale down": 1, "Scale up": 1, "OK": 2}
