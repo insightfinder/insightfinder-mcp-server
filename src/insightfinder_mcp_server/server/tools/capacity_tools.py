@@ -28,7 +28,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_WINDOW_DAYS = 7
 # Most workload rows one overview returns; the rest are counted.
-_MAX_ROWS = 100
+_MAX_ROWS = 50
+# Most rows each shorter list holds, so the largest result stays under the chat's size limit.
+_MAX_TOP_N = 20
 # Rows come in this order; within a label, the most reclaimable memory first.
 _LABEL_ORDER = ("Scale up", "Right-size", "Investigate", "Scale down", "Scale down candidate")
 _MIB_PER_GIB = 1024.0
@@ -261,6 +263,9 @@ def build_overview(data: Dict[str, Any], tz_name: str, top_n: int) -> Dict[str, 
             pool["reclaimable_workload_memory_in_hosts"] = round(
                 reclaimable / row["memory_capacity_gib"], 1)
         pools.append(pool)
+    # Fullest pools first; the lists below are capped so the result stays under the chat's limit.
+    pools.sort(key=lambda r: -max(r.get("cpu_p95_percent") or 0, r.get("memory_p95_percent") or 0))
+    at_limit = [r for r in rows if r.get("cpu_at_limit")]
     totals = _totals(data.get("totals") or {})
     return {
         "status": "success",
@@ -287,13 +292,15 @@ def build_overview(data: Dict[str, Any], tz_name: str, top_n: int) -> Dict[str, 
             "note": ("No CPU request is collected, so CPU is compared with its limit and no "
                      "reclaimable-cores total exists. Idle = p95 of the busiest replica under "
                      "10% of the limit."),
-            "at_limit": [_pick(r, _CPU_KEYS) for r in rows if r.get("cpu_at_limit")],
+            "at_limit": [_pick(r, _CPU_KEYS) for r in at_limit[:top_n]],
+            "at_limit_not_shown": max(0, len(at_limit) - top_n),
             "idle": [_pick(r, _CPU_KEYS) for r in idle[:top_n]],
             "idle_not_shown": max(0, len(idle) - top_n),
         },
         "fewer_replicas_candidates": [_pick(r, _REPLICA_KEYS) for r in fewer[:top_n]],
         "fewer_replicas_not_shown": max(0, len(fewer) - top_n),
-        "host_pools": pools,
+        "host_pools": pools[:top_n],
+        "host_pools_not_shown": max(0, len(pools) - top_n),
         "caveats": [
             "A peak over this window misses spikes that come less often (monthly batch jobs).",
             "Where the memory request equals the limit, lowering the request lowers the limit too.",
@@ -391,7 +398,8 @@ async def get_capacity_overview(
     Use this FIRST, and normally ONLY this, for any question about capacity, cost, savings,
     optimization, right-sizing, scaling up or down, over- or under-provisioning, headroom or
     utilization of a system. It reads every metric project of the system and already returns one
-    row per workload that needs a change: do not call another tool per project or per instance.
+    row per workload that needs a change, at most 50: do not call another tool per project or per
+    instance. Rows counted in `workloads_not_shown` come from get_rightsizing_recommendations.
 
     The numbers are usage statistics over the window (default: last 7 days, at most 30). Load is
     measured by these values only, never by anomaly counts. Savings are in GiB, cores, replicas
@@ -402,19 +410,20 @@ async def get_capacity_overview(
         system_name: System display name or id (required).
         project_names: Only these projects of the system. A project of another system is rejected.
         start_time / end_time: Window; human-readable or milliseconds. Longer than 30 days is cut.
-        top_n: How many rows the idle-CPU and fewer-replica lists hold (default 10).
+        top_n: How many rows each CPU, fewer-replica and host-pool list holds (default 10).
 
     Returns:
         scope (system, projects read, window, time zone, partial / coverage, not assessable),
-        totals, by_label (workloads and reclaimable GiB per label), workloads (every sized row
-        that needs a change), cpu (at limit, idle), fewer_replicas_candidates, host_pools (nodes
-        and VMs known by percent) and caveats. `scope.partial` true means the time budget cut the
+        totals, by_label (workloads and reclaimable GiB per label), workloads (the sized rows
+        that need a change, at most 50), cpu (at limit, idle), fewer_replicas_candidates,
+        host_pools (nodes and VMs known by percent) and caveats. `scope.partial` true means the
+        time budget cut the
         read: say so and give the coverage.
     """
     fetched = await _fetch(system_name, project_names or [], start_time, end_time)
     if "error" in fetched:
         return fetched["error"]
-    return build_overview(fetched["data"], fetched["tz"], max(1, min(top_n, 50)))
+    return build_overview(fetched["data"], fetched["tz"], max(1, min(top_n, _MAX_TOP_N)))
 
 
 @mcp_server.tool()
@@ -429,8 +438,9 @@ async def get_rightsizing_recommendations(
     """
     Drill-down into one project or one workload (component_name) AFTER get_capacity_overview,
     only when the user asks about that project or workload, or wants the rows that need no
-    change. The overview already holds every row that needs a change; this call reads the data
-    again. Each row: memory request and limit, peak and p95 usage, the proposed value, what can
+    change or the ones the overview counted as not shown. The overview holds at most 50 rows that
+    need a change; this call reads the data again. Each row: memory request and limit, peak and
+    p95 usage, the proposed value, what can
     be reclaimed and a label (Scale up, Scale down, Right-size, Investigate, OK).
 
     Labels and proposed values are computed by InsightFinder from the window's usage: quote them
