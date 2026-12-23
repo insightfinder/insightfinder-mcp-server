@@ -1233,7 +1233,8 @@ class InsightFinderAPIClient:
         try:
             # InfrastructureCore gives itself a 180 s budget and answers partial past it.
             async with httpx.AsyncClient(timeout=_CAPACITY_TIMEOUT_S) as client:
-                response = await client.get(f"{self.base_url}/api/v1/metric-stats-external",
+                base_url = settings.INSIGHTFINDER_INTERNAL_API_URL or self.base_url
+                response = await client.get(f"{base_url}/api/v1/metric-stats-external",
                                             params=params, headers=self.headers)
                 response.raise_for_status()
                 data = response.json()
