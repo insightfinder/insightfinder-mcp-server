@@ -766,6 +766,71 @@ class InsightFinderAPIClient:
                 logger.error(f"servicenow ticket timeline unexpected error: {e}")
                 return {"status": "error", "message": f"Internal error: {str(e)}"}
 
+    RCA_EVIDENCE_EVENT_TYPES = ("incident", "metricanomaly", "loganomaly", "deployment")
+
+    async def get_rca_evidence(
+        self,
+        system_name: str,
+        start_time_ms: int,
+        end_time_ms: int,
+        event_types: Optional[List[str]] = None,
+        instance_name: Optional[str] = None,
+        component_name: Optional[str] = None,
+        limit: int = 200,
+        system_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        The events of one instance or component in a range, filtered by UIE (II-26508).
+        With `system_id`, UIE finds the system by its id (owned by this client's user) instead
+        of searching display names.
+
+        Calls GET /api/external/v1/rca-evidence. The range is at most 7 days; `instance_name`
+        also matches the instance's containers (`<container>_<instance>`); `component_name` is
+        exact. When more than `limit` events match (capped at 1000 by UIE), the latest are kept.
+
+        Returns:
+            {"status": "success", "total_matched": n, "truncated": bool, "events": [...]}, each
+                event with eventType, time, endTime, project, instance, component, pattern,
+                score, isIncident and, for log events, content (the first 300 characters)
+            {"status": "error", "message": ...} otherwise
+        """
+        url = f"{self.base_url}/api/external/v1/rca-evidence"
+        params: Dict[str, Any] = {"startTime": start_time_ms, "endTime": end_time_ms, "limit": limit}
+        if system_id:
+            params["systemId"] = system_id
+        else:
+            params["systemName"] = system_name
+        if event_types:
+            params["eventTypes"] = ",".join(event_types)
+        if instance_name:
+            params["instanceName"] = instance_name
+        if component_name:
+            params["componentName"] = component_name
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            try:
+                response = await client.get(url, params=params, headers=self.headers)
+                response.raise_for_status()
+                raw = response.json() if response.content.strip() else {}
+                return {
+                    "status": "success",
+                    "total_matched": int(raw.get("totalMatched", 0) or 0),
+                    "truncated": bool(raw.get("truncated", False)),
+                    "events": raw.get("events", []) or [],
+                }
+            except httpx.HTTPStatusError as e:
+                detail = (e.response.text or "").strip()[:300]
+                logger.error(f"rca evidence API error {e.response.status_code}: {detail}")
+                message = f"API request failed: {e.response.status_code}"
+                return {"status": "error", "message": f"{message}: {detail}" if detail else message}
+            except httpx.TimeoutException:
+                return {"status": "error", "message": "Request timeout - API took too long to respond"}
+            except httpx.RequestError as e:
+                logger.error(f"rca evidence network error: {e}")
+                return {"status": "error", "message": f"Network error: {str(e)}"}
+            except Exception as e:
+                logger.error(f"rca evidence unexpected error: {e}")
+                return {"status": "error", "message": f"Internal error: {str(e)}"}
+
     async def predict_incidents(
         self,
         system_name: str,
@@ -1300,10 +1365,15 @@ class InsightFinderAPIClient:
         instance_name: str,
         metric_list: List[str],
         start_time_ms: int,
-        end_time_ms: int
+        end_time_ms: int,
+        customer_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Fetch metric time-series data for specified metrics and instance.
+
+        With `customer_name` (the project's owner), project_name and instance_name are taken as
+        the real names and the project is not searched for in the system list (30 s for a user
+        with hundreds of systems).
         
         Args:
             project_name: Name of the project to query
@@ -1323,8 +1393,11 @@ class InsightFinderAPIClient:
         url = f"{self.base_url}{api_path}"
         
         # Get the correct customer name and actual project name for this project
-        project_info = await self.get_customer_name_for_project(project_name)
-        if project_info:
+        project_info = None if customer_name else await self.get_customer_name_for_project(project_name)
+        if customer_name:
+            instance_list = []
+            display_to_real_map = {}
+        elif project_info:
             customer_name, actual_project_name, display_project_name, instance_list, system_id, display_to_real_map = project_info
             # Use the actual project name returned from the API (not the display name)
             project_name = actual_project_name

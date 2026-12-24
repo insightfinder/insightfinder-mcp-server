@@ -135,6 +135,10 @@ def set_request_context(request: Request, api_client: InsightFinderAPIClient):
     # Extract and store WeatherAPI key if provided
     _current_weatherapi_key.set(extract_weatherapi_key_from_headers(request))
 
+def get_current_request() -> Optional[Request]:
+    """The HTTP request of the current context, or None (stdio)."""
+    return _current_request.get()
+
 def get_current_api_client() -> Optional[InsightFinderAPIClient]:
     """Get the API client for the current request context.
 
